@@ -1,0 +1,45 @@
+apiVersion: crd.chenshaowen.com/v1
+kind: Task
+metadata:
+  name: get-node-labels
+  namespace: ops-system
+spec:
+  desc: get labels of nodes in cluster
+  host: anymaster
+  variables:
+    nodename:
+      display: node name
+      required: false
+      desc: node name, empty means all nodes
+      default: ""
+    selector:
+      display: label selector
+      required: false
+      desc: filter nodes by label selector, only used when node name is empty
+      default: ""
+  steps:
+    - name: get-node-labels
+      content: |
+        NODE="${nodename:-}"
+        SELECTOR="${selector:-}"
+
+        if [[ -n "$NODE" ]]; then
+          kubectl get node "$NODE" -o json | jq -r '
+            .metadata.labels // {} | to_entries | sort_by(.key)[] | "\(.key)=\(.value)"
+          '
+        else
+          if [[ -n "$SELECTOR" ]]; then
+            NODES_JSON=$(kubectl get nodes -l "$SELECTOR" -o json)
+          else
+            NODES_JSON=$(kubectl get nodes -o json)
+          fi
+          echo "$NODES_JSON" | jq -r '
+            if [.items[]?] | length == 0 then
+              "no nodes found"
+            else
+              .items[] |
+              ((.metadata.labels // {}) | to_entries | sort_by(.key) | map("\(.key)=\(.value)") | join(", ")) as $labels |
+              "\(.metadata.name): \($labels)"
+            end
+          '
+        fi

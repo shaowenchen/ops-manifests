@@ -1,0 +1,13 @@
+apiVersion: crd.chenshaowen.com/v1
+kind: Pipeline
+metadata:
+  name: get-node-labels
+  namespace: ops-system
+  labels:
+    ops/copilot: enabled
+spec:
+  desc: get labels of nodes in the cluster
+  tasks:
+    - name: get-node-labels
+      desc: get node labels by node name, or list labels of all nodes
+      taskRef: get-node-labels
