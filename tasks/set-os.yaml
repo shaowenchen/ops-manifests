@@ -12,6 +12,15 @@ spec:
     - name: install-packages
       content: |
         timeout 5 "DEBIAN_FRONTEND=noninteractive apt-get install -y openssl socat conntrack ipset ebtables chrony ipvsadm > /dev/null 2>&1" || echo "install failed"
+    - name: kernel-modules
+      content: |
+        printf "overlay\nbr_netfilter\nnf_conntrack\n" > /etc/modules-load.d/k8s.conf
+        modprobe overlay
+        modprobe br_netfilter
+        modprobe nf_conntrack
+    - name: bridge-sysctl
+      content: |
+        printf "net.bridge.bridge-nf-call-iptables = 1\nnet.bridge.bridge-nf-call-ip6tables = 1\nnet.ipv4.ip_forward = 1\n" > /etc/sysctl.d/99-k8s.conf
     - name: max-pid
       content: |
         echo "kernel.pid_max=4194303 " >> /etc/sysctl.conf
