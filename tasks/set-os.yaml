@@ -21,6 +21,7 @@ spec:
     - name: bridge-sysctl
       content: |
         printf "net.bridge.bridge-nf-call-iptables = 1\nnet.bridge.bridge-nf-call-ip6tables = 1\nnet.ipv4.ip_forward = 1\n" > /etc/sysctl.d/99-k8s.conf
+        sysctl -p /etc/sysctl.d/99-k8s.conf > /dev/null 2>&1 || echo "bridge sysctl apply failed"
     - name: max-pid
       content: |
         echo "kernel.pid_max=4194303 " >> /etc/sysctl.conf
