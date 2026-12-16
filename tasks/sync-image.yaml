@@ -146,13 +146,21 @@ spec:
 
         FAILED=0
         SUCCESS=0
+        TOTAL=$(grep -c . "$LIST_FILE")
+        IDX=0
+        START_ALL=$(date +%s)
+        log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1"; }
+
+        log "待同步镜像数：${TOTAL}"
 
         while IFS= read -r IMAGE; do
           IMAGE=$(printf '%s' "$IMAGE" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
           [ -z "$IMAGE" ] && continue
+          IDX=$((IDX + 1))
+          START=$(date +%s)
 
           printf '\n%s\n' "--------------------------------------------"
-          printf '%s\n' "正在处理：${GREEN}${IMAGE}${NC}"
+          log "(${IDX}/${TOTAL}) 开始处理：${IMAGE}"
 
           SAFE_NAME=$(printf '%s' "$IMAGE" | sed 's#[^A-Za-z0-9._-]#_#g')
           TAR_FILE="${TMP_DIR}/${SAFE_NAME}.tar"
@@ -169,66 +177,84 @@ spec:
 
           printf '%s\n' "${YELLOW}[1] 源端准备/打包${NC}"
           if ! image_exists_on_source "$IMAGE"; then
-            printf '%s\n' "${YELLOW}[INFO] 源端不存在该镜像，开始拉取${NC}"
+            log "源端(${SRC_HOST:-local}) 不存在该镜像，开始拉取"
             if ! pull_on_source "$IMAGE"; then
               printf '%s\n' "${RED}❌ 源端拉取失败${NC}"
+              log "(${IDX}/${TOTAL}) 失败：${IMAGE}（源端拉取失败，耗时 $(( $(date +%s) - START ))s）"
               cleanup
               FAILED=$((FAILED + 1))
               continue
             fi
           else
-            printf '%s\n' "${GREEN}[INFO] 源端已存在该镜像${NC}"
+            log "源端(${SRC_HOST:-local}) 已存在该镜像"
           fi
 
           if have_src; then
+            log "在源端 ${SRC_HOST} 打包镜像到 ${TAR_FILE}"
             if ! ssh -n "$SRC_HOST" "$NERDCTL save -o $QTAR $QIMG"; then
               printf '%s\n' "${RED}❌ 打包失败${NC}"
+              log "(${IDX}/${TOTAL}) 失败：${IMAGE}（打包失败，耗时 $(( $(date +%s) - START ))s）"
               cleanup
               FAILED=$((FAILED + 1))
               continue
             fi
 
             printf '%s\n' "${YELLOW}[2] 下载到本地${NC}"
+            log "从 ${SRC_HOST} 下载 ${TAR_FILE} 到本地"
             if ! scp "${SRC_HOST}:${TAR_FILE}" "$TAR_FILE" < /dev/null; then
               printf '%s\n' "${RED}❌ 下载失败${NC}"
+              log "(${IDX}/${TOTAL}) 失败：${IMAGE}（下载失败，耗时 $(( $(date +%s) - START ))s）"
               cleanup
               FAILED=$((FAILED + 1))
               continue
             fi
           else
+            log "在本地打包镜像到 ${TAR_FILE}"
             if ! $NERDCTL save -o "$TAR_FILE" "$IMAGE"; then
               printf '%s\n' "${RED}❌ 打包失败${NC}"
+              log "(${IDX}/${TOTAL}) 失败：${IMAGE}（打包失败，耗时 $(( $(date +%s) - START ))s）"
               cleanup
               FAILED=$((FAILED + 1))
               continue
             fi
           fi
 
+          if [ -f "$TAR_FILE" ]; then
+            log "打包完成，tar 大小：$(du -h "$TAR_FILE" | awk '{print $1}')"
+          fi
+
           printf '%s\n' "${YELLOW}[3] 上传到目标${NC}"
+          log "上传 ${TAR_FILE} 到 ${DST_HOST}:${TAR_FILE}"
           if ! scp "$TAR_FILE" "${DST_HOST}:${TAR_FILE}" < /dev/null; then
             printf '%s\n' "${RED}❌ 上传失败${NC}"
+            log "(${IDX}/${TOTAL}) 失败：${IMAGE}（上传失败，耗时 $(( $(date +%s) - START ))s）"
             cleanup
             FAILED=$((FAILED + 1))
             continue
           fi
 
           printf '%s\n' "${YELLOW}[4] 目标加载${NC}"
+          log "在目标 ${DST_HOST} 加载镜像"
           if ssh -n "$DST_HOST" \
               "$NERDCTL rmi $QIMG >/dev/null 2>&1 || true; $NERDCTL load -i $QTAR"; then
             if ssh -n "$DST_HOST" \
                 "$NERDCTL images --format '{{.Repository}}:{{.Tag}}'" | grep -Fxq "$IMAGE"; then
               printf '%s\n' "${GREEN}✅ 同步完成${NC}"
+              log "(${IDX}/${TOTAL}) 成功：${IMAGE}（耗时 $(( $(date +%s) - START ))s）"
               SUCCESS=$((SUCCESS + 1))
             else
               printf '%s\n' "${RED}❌ 目标校验失败${NC}"
+              log "(${IDX}/${TOTAL}) 失败：${IMAGE}（目标校验失败，耗时 $(( $(date +%s) - START ))s）"
               FAILED=$((FAILED + 1))
             fi
           else
             printf '%s\n' "${RED}❌ 加载失败${NC}"
+            log "(${IDX}/${TOTAL}) 失败：${IMAGE}（加载失败，耗时 $(( $(date +%s) - START ))s）"
             FAILED=$((FAILED + 1))
           fi
 
           printf '%s\n' "${YELLOW}[5] 清理临时文件${NC}"
+          log "清理临时文件 ${TAR_FILE}"
           cleanup
 
         done < "$LIST_FILE"
@@ -237,6 +263,7 @@ spec:
 
         printf '\n%s\n' "--------------------------------------------"
         printf '%s\n' "完成：${GREEN}成功 ${SUCCESS}${NC}，${RED}失败 ${FAILED}${NC}"
+        log "全部完成：成功 ${SUCCESS}，失败 ${FAILED}，总耗时 $(( $(date +%s) - START_ALL ))s"
         if [ "$FAILED" -gt 0 ]; then
           exit 1
         fi
