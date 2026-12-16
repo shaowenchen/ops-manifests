@@ -1,38 +1,236 @@
-# kubectl create secret generic ops-secret \
-#   --type=kubernetes.io/dockerconfigjson \
-#   --from-file=.dockerconfigjson=$HOME/.docker/config.json \
-#   -n ops-system
 apiVersion: crd.chenshaowen.com/v1
 kind: Task
 metadata:
   name: sync-image
   namespace: ops-system
 spec:
-  desc: sync image
-  runtimeImage: registry.cn-beijing.aliyuncs.com/opshub/ghcr-io-containerd-nerdctl
+  desc: >-
+    Sync container images from src host (or local host when src is empty) to dst
+    host via nerdctl save/load and scp. images accepts a comma-separated list or
+    'all' to sync every image on the source host.
+  host: anymaster
   variables:
-    source:
-      display: source image
+    images:
+      display: "Comma-separated image list (e.g. nginx:1.25,redis:7), or 'all'"
       required: true
-    destination:
-      display: destination image
+    dst:
+      display: "Destination host (hostname or IP)"
       required: true
-    secret_name:
-      display: secret name
-      required: true
-  mounts:
-    - hostPath: /run/containerd/containerd.sock
-      mountPath: /run/containerd/containerd.sock
-    - secret:
-        name: ${secret_name}
-        mountPath: /root/.docker
+    src:
+      display: "Source host (hostname or IP); leave empty to use local host"
+      required: false
+      default: ""
+    platform:
+      display: "Target platform (e.g. linux/amd64); leave empty to use source default"
+      required: false
+      default: ""
+    tmp_dir:
+      display: "Shared temp directory path (e.g. /tmp/ops-sync-images)"
+      required: false
+      default: /tmp/ops-sync-images
   steps:
-    - name: pull-image
+    - name: sync-image
       content: |
-        nerdctl pull ${source}
-    - name: tag-image
-      content: |
-        nerdctl tag ${source} ${destination}
-    - name: push-image
-      content: |
-        nerdctl push ${destination}
+        #!/bin/bash
+        GREEN=$'\033[0;32m'
+        YELLOW=$'\033[1;33m'
+        RED=$'\033[0;31m'
+        NC=$'\033[0m'
+
+        IMAGES="${images}"
+        SRC_HOST="${src}"
+        DST_HOST="${dst}"
+        PLATFORM="${platform}"
+        TMP_DIR="${tmp_dir}"
+
+        NERDCTL="nerdctl -n k8s.io"
+
+        [[ -z "$TMP_DIR" ]] && TMP_DIR=/tmp/ops-sync-images
+
+        shq() { printf '%q' "$1"; }
+        have_src() { [[ -n "$SRC_HOST" ]]; }
+
+        if [[ -z "$DST_HOST" ]]; then
+          echo -e "${RED}❌ dst is required${NC}" >&2
+          exit 1
+        fi
+
+        if ! mkdir -p "$TMP_DIR"; then
+          echo -e "${RED}❌ cannot mkdir tmp_dir locally${NC}" >&2
+          exit 1
+        fi
+        if ! ssh -n "${DST_HOST}" "mkdir -p $(shq "$TMP_DIR")"; then
+          echo -e "${RED}❌ cannot mkdir tmp_dir on dst${NC}" >&2
+          exit 1
+        fi
+        if have_src; then
+          if ! ssh -n "${SRC_HOST}" "mkdir -p $(shq "$TMP_DIR")"; then
+            echo -e "${RED}❌ cannot mkdir tmp_dir on src${NC}" >&2
+            exit 1
+          fi
+        fi
+
+        # Resolve image list
+        IMAGES_TRIM=$(printf '%s' "$IMAGES" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+        if [[ "$IMAGES_TRIM" == "all" ]]; then
+          if have_src; then
+            echo -e "${YELLOW}[INFO] images=all, listing images on src ${SRC_HOST}${NC}"
+            RAW_LIST=$(ssh -n "${SRC_HOST}" \
+              "$NERDCTL images --format '{{.Repository}}:{{.Tag}}'") || {
+              echo -e "${RED}❌ cannot list images on src${NC}" >&2
+              exit 1
+            }
+          else
+            echo -e "${YELLOW}[INFO] images=all, listing images on local host${NC}"
+            RAW_LIST=$($NERDCTL images --format '{{.Repository}}:{{.Tag}}') || {
+              echo -e "${RED}❌ cannot list local images${NC}" >&2
+              exit 1
+            }
+          fi
+          IMAGE_LIST=$(printf '%s\n' "$RAW_LIST" | tr -d '\r' \
+            | grep -v '<none>' | grep -v '^[[:space:]]*$' | sort -u)
+        else
+          IMAGE_LIST=$(printf '%s\n' "$IMAGES" | tr -d '\r' | tr ',' '\n' \
+            | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$')
+        fi
+
+        if [[ -z "$IMAGE_LIST" ]]; then
+          echo -e "${RED}❌ no images to sync${NC}" >&2
+          exit 1
+        fi
+
+        image_exists_on_source() {
+          local img="$1"
+          local out
+          if have_src; then
+            if [[ -n "$PLATFORM" ]]; then
+              out=$(ssh -n "${SRC_HOST}" \
+                "$NERDCTL images --format '{{.Repository}}:{{.Tag}} {{.Platform}}'") || return 1
+              printf '%s\n' "$out" | awk -v i="$img" -v p="$PLATFORM" \
+                '$1==i && index($2,p)==1{f=1} END{exit !f}'
+            else
+              out=$(ssh -n "${SRC_HOST}" \
+                "$NERDCTL images --format '{{.Repository}}:{{.Tag}}'") || return 1
+              printf '%s\n' "$out" | grep -Fxq "$img"
+            fi
+          else
+            if [[ -n "$PLATFORM" ]]; then
+              out=$($NERDCTL images --format '{{.Repository}}:{{.Tag}} {{.Platform}}') || return 1
+              printf '%s\n' "$out" | awk -v i="$img" -v p="$PLATFORM" \
+                '$1==i && index($2,p)==1{f=1} END{exit !f}'
+            else
+              out=$($NERDCTL images --format '{{.Repository}}:{{.Tag}}') || return 1
+              printf '%s\n' "$out" | grep -Fxq "$img"
+            fi
+          fi
+        }
+
+        pull_on_source() {
+          local img="$1"
+          if have_src; then
+            local cmd="$NERDCTL pull"
+            [[ -n "$PLATFORM" ]] && cmd="$cmd --platform $(shq "$PLATFORM")"
+            ssh -n "${SRC_HOST}" "$cmd $(shq "$img")"
+          else
+            if [[ -n "$PLATFORM" ]]; then
+              $NERDCTL pull --platform "$PLATFORM" "$img"
+            else
+              $NERDCTL pull "$img"
+            fi
+          fi
+        }
+
+        FAILED=0
+        SUCCESS=0
+
+        while IFS= read -r IMAGE; do
+          IMAGE=$(printf '%s' "$IMAGE" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          [[ -z "$IMAGE" ]] && continue
+
+          echo -e "\n--------------------------------------------"
+          echo -e "正在处理：${GREEN}${IMAGE}${NC}"
+
+          SAFE_NAME=$(printf '%s' "$IMAGE" | sed 's#[^A-Za-z0-9._-]#_#g')
+          TAR_FILE="${TMP_DIR}/${SAFE_NAME}.tar"
+          QTAR=$(shq "$TAR_FILE")
+          QIMG=$(shq "$IMAGE")
+
+          cleanup() {
+            rm -f "$TAR_FILE" 2>/dev/null || true
+            if have_src; then
+              ssh -n "${SRC_HOST}" "rm -f ${QTAR}" 2>/dev/null || true
+            fi
+            ssh -n "${DST_HOST}" "rm -f ${QTAR}" 2>/dev/null || true
+          }
+
+          echo -e "${YELLOW}[1] 源端准备/打包${NC}"
+          if ! image_exists_on_source "$IMAGE"; then
+            echo -e "${YELLOW}[INFO] 源端不存在该镜像，开始拉取${NC}"
+            if ! pull_on_source "$IMAGE"; then
+              echo -e "${RED}❌ 源端拉取失败${NC}"
+              cleanup
+              FAILED=$((FAILED + 1))
+              continue
+            fi
+          else
+            echo -e "${GREEN}[INFO] 源端已存在该镜像${NC}"
+          fi
+
+          if have_src; then
+            if ! ssh -n "${SRC_HOST}" "$NERDCTL save -o ${QTAR} ${QIMG}"; then
+              echo -e "${RED}❌ 打包失败${NC}"
+              cleanup
+              FAILED=$((FAILED + 1))
+              continue
+            fi
+
+            echo -e "${YELLOW}[2] 下载到本地${NC}"
+            if ! scp "${SRC_HOST}:${TAR_FILE}" "$TAR_FILE" < /dev/null; then
+              echo -e "${RED}❌ 下载失败${NC}"
+              cleanup
+              FAILED=$((FAILED + 1))
+              continue
+            fi
+          else
+            if ! $NERDCTL save -o "$TAR_FILE" "$IMAGE"; then
+              echo -e "${RED}❌ 打包失败${NC}"
+              cleanup
+              FAILED=$((FAILED + 1))
+              continue
+            fi
+          fi
+
+          echo -e "${YELLOW}[3] 上传到目标${NC}"
+          if ! scp "$TAR_FILE" "${DST_HOST}:${TAR_FILE}" < /dev/null; then
+            echo -e "${RED}❌ 上传失败${NC}"
+            cleanup
+            FAILED=$((FAILED + 1))
+            continue
+          fi
+
+          echo -e "${YELLOW}[4] 目标加载${NC}"
+          if ssh -n "${DST_HOST}" \
+              "$NERDCTL rmi ${QIMG} >/dev/null 2>&1 || true; $NERDCTL load -i ${QTAR}"; then
+            if ssh -n "${DST_HOST}" \
+                "$NERDCTL images --format '{{.Repository}}:{{.Tag}}'" | grep -Fxq "$IMAGE"; then
+              echo -e "${GREEN}✅ 同步完成${NC}"
+              SUCCESS=$((SUCCESS + 1))
+            else
+              echo -e "${RED}❌ 目标校验失败${NC}"
+              FAILED=$((FAILED + 1))
+            fi
+          else
+            echo -e "${RED}❌ 加载失败${NC}"
+            FAILED=$((FAILED + 1))
+          fi
+
+          echo -e "${YELLOW}[5] 清理临时文件${NC}"
+          cleanup
+
+        done <<< "$IMAGE_LIST"
+
+        echo -e "\n--------------------------------------------"
+        echo -e "完成：${GREEN}成功 ${SUCCESS}${NC}，${RED}失败 ${FAILED}${NC}"
+        if [[ "$FAILED" -gt 0 ]]; then
+          exit 1
+        fi
